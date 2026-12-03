@@ -12,7 +12,7 @@
   - **`AccuracySynth`**: Hardware-faithful stereo `DirectSound` mixer (`12,797 Hz` Mode 0 / `15,280 Hz` Mode 1, 17.15 fixed-point resampling, `(pcm_i8 * gain) >> 13` saturating 8-bit Left/Right FIFO accumulation, `256 / N` headroom table, and loop-count decrement).
   - **`StudioSynth`**: High-fidelity `48,000 Hz` `f32` stereo renderer with linear interpolation, smooth stereo imaging, and guaranteed finite non-NaN output.
 - **Zero-Allocation Pattern Decoder & Sequencer**: `PatternView`, `PatternRowIter`, and `SongPlayer` supporting 4–16 channels, 64-row patterns, and ProTracker effects (`0`–`F`).
-- **Hardened WAV16 & SoundFont 2.04 Export (`alloc`)**: Mono & stereo 16-bit PCM WAV encoders plus a single-allocation SF2 2.04 builder with `(pcm_offset, len)` deduplication, a 32 MiB PCM cap (`MAX_TOTAL_PCM_BYTES`), and checked RIFF arithmetic.
+- **Hardened WAV16 & SoundFont 2.04 Export (`alloc`)**: Mono & stereo 16-bit PCM WAV encoders plus a hardened SF2 2.04 builder with `(pcm_offset, len)` deduplication, a 32 MiB PCM cap (`MAX_TOTAL_PCM_BYTES`), and checked RIFF arithmetic.
 
 ---
 

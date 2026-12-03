@@ -156,15 +156,41 @@ struct ShdrEntry {
     loop_start: u32,
     loop_end: u32,
     sample_rate: u32,
+    pitch_correction: i8,
     looped: bool,
     is_sfx: bool,
     ordinal: usize,
 }
 
+/// Maps a ProTracker 4-bit signed finetune nibble (`0..=7` -> `0..=+7`, `8..=15` -> `-8..=-1`,
+/// in 1/8 semitone = 12.5-cent steps) to SF2 2.04 `chPitchCorrection` cents (`-100..=+88`).
+const fn finetune_to_cents(finetune: u8) -> i8 {
+    let ft = finetune & 0x0F;
+    let signed: i16 = if ft >= 8 {
+        (ft as i16) - 16
+    } else {
+        ft as i16
+    };
+    let rounded = if signed >= 0 {
+        (signed * 25 + 1) / 2
+    } else {
+        (signed * 25 - 1) / 2
+    };
+    if rounded < -100 {
+        -100
+    } else if rounded > 100 {
+        100
+    } else {
+        rounded as i8
+    }
+}
+
 /// Compiles all non-empty music and SFX samples in `audio` into a `SoundFont` 2.04 (`.sf2`) bank.
 ///
-/// - Bank `0`: Music instrument samples (`NATIVE_MUSIC_RATE_HZ`, `ROOT_KEY = 60`).
-/// - Bank `1`: SFX samples (`NATIVE_SFX_RATE_HZ`, `ROOT_KEY = 60`).
+/// - Bank `0+`: Music instrument samples (`NATIVE_MUSIC_RATE_HZ`, `ROOT_KEY = 60`), spanning
+///   additional banks if more than 128 music samples are present.
+/// - Bank `max(1, ceil(music_count / 128))+`: SFX samples (`NATIVE_SFX_RATE_HZ`, `ROOT_KEY = 60`),
+///   guaranteed never to collide with music `(wBank, wPreset)` pairs.
 /// - Deduplicates aliased PCM slices by `(pcm_offset, len)` and caps total expanded 16-bit PCM
 ///   at [`MAX_TOTAL_PCM_BYTES`] (`32 MiB`).
 ///
@@ -183,90 +209,94 @@ pub fn build_sf2<'a>(audio: &TorusAudio<'a>, bank_name: &str) -> Result<Vec<u8>>
     let mut sfx_prog: u16 = 0;
 
     let mut push_sample = |sample: Sample<'a>, is_sfx: bool, ordinal: usize| -> Result<()> {
-        if sample.pcm.is_empty() {
-            return Ok(());
-        }
-        let (start, end) = if let Some(u) = unique
-            .iter()
-            .find(|u| u.pcm_offset == sample.header.pcm_offset && u.pcm.len() == sample.pcm.len())
-        {
-            (u.start, u.end)
-        } else {
-            let add_bytes = sample
-                .pcm
-                .len()
-                .checked_mul(2)
-                .and_then(|b| b.checked_add(SF2_SAMPLE_PAD_BYTES.len()))
-                .ok_or(Error::SizeOverflow)?;
-            total_pcm_bytes = total_pcm_bytes
-                .checked_add(add_bytes)
-                .ok_or(Error::SizeOverflow)?;
-            if total_pcm_bytes > MAX_TOTAL_PCM_BYTES {
-                return Err(Error::AllocationLimitExceeded {
-                    requested: total_pcm_bytes,
-                    limit: MAX_TOTAL_PCM_BYTES,
-                });
+            if sample.pcm.is_empty() {
+                return Ok(());
             }
-            let len_u32 = u32::try_from(sample.pcm.len()).map_err(|_| Error::SizeOverflow)?;
-            let s = cursor_samples;
-            let e = s.checked_add(len_u32).ok_or(Error::SizeOverflow)?;
-            cursor_samples = e
-                .checked_add(SF2_SAMPLE_PAD)
-                .ok_or(Error::SizeOverflow)?;
-            unique.push(UniqueSample {
-                pcm_offset: sample.header.pcm_offset,
-                pcm: sample.pcm,
-                start: s,
-                end: e,
-            });
-            (s, e)
-        };
+            let (start, end) = if let Some(u) = unique
+                .iter()
+                .find(|u| u.pcm_offset == sample.header.pcm_offset && u.pcm.len() == sample.pcm.len())
+            {
+                (u.start, u.end)
+            } else {
+                let add_bytes = sample
+                    .pcm
+                    .len()
+                    .checked_mul(2)
+                    .and_then(|b| b.checked_add(SF2_SAMPLE_PAD_BYTES.len()))
+                    .ok_or(Error::SizeOverflow)?;
+                total_pcm_bytes = total_pcm_bytes
+                    .checked_add(add_bytes)
+                    .ok_or(Error::SizeOverflow)?;
+                if total_pcm_bytes > MAX_TOTAL_PCM_BYTES {
+                    return Err(Error::AllocationLimitExceeded {
+                        requested: total_pcm_bytes,
+                        limit: MAX_TOTAL_PCM_BYTES,
+                    });
+                }
+                let len_u32 = u32::try_from(sample.pcm.len()).map_err(|_| Error::SizeOverflow)?;
+                let s = cursor_samples;
+                let e = s.checked_add(len_u32).ok_or(Error::SizeOverflow)?;
+                cursor_samples = e
+                    .checked_add(SF2_SAMPLE_PAD)
+                    .ok_or(Error::SizeOverflow)?;
+                unique.push(UniqueSample {
+                    pcm_offset: sample.header.pcm_offset,
+                    pcm: sample.pcm,
+                    start: s,
+                    end: e,
+                });
+                (s, e)
+            };
 
-        let looped = sample.header.is_looped();
-        let (loop_start, loop_end) = if looped {
-            let ls = start
-                .checked_add(sample.header.loop_start)
-                .unwrap_or(start)
-                .min(end);
-            let le = start
-                .checked_add(sample.header.loop_end())
-                .unwrap_or(end)
-                .min(end);
-            if le > ls {
-                (ls, le)
+            let looped = sample.header.is_looped();
+            let (loop_start, loop_end) = if looped {
+                let ls = start
+                    .checked_add(sample.header.loop_start)
+                    .unwrap_or(start)
+                    .min(end);
+                let le = start
+                    .checked_add(sample.header.loop_end())
+                    .unwrap_or(end)
+                    .min(end);
+                if le > ls {
+                    (ls, le)
+                } else {
+                    (start, end)
+                }
             } else {
                 (start, end)
-            }
-        } else {
-            (start, end)
-        };
+            };
 
-        let (bank_idx, prog_idx, rate) = if is_sfx {
-            let b = 1u16.saturating_add(sfx_prog / 128);
-            let p = sfx_prog % 128;
-            sfx_prog = sfx_prog.checked_add(1).ok_or(Error::TableLimitExceeded)?;
-            (b, p, NATIVE_SFX_RATE_HZ)
-        } else {
-            let b = music_prog / 128;
-            let p = music_prog % 128;
-            music_prog = music_prog.checked_add(1).ok_or(Error::TableLimitExceeded)?;
-            (b, p, NATIVE_MUSIC_RATE_HZ)
-        };
+            let (bank_idx, prog_idx, rate) = if is_sfx {
+                let sfx_base_bank = music_prog.div_ceil(128).max(1);
+                let b = sfx_base_bank
+                    .checked_add(sfx_prog / 128)
+                    .ok_or(Error::TableLimitExceeded)?;
+                let p = sfx_prog % 128;
+                sfx_prog = sfx_prog.checked_add(1).ok_or(Error::TableLimitExceeded)?;
+                (b, p, NATIVE_SFX_RATE_HZ)
+            } else {
+                let b = music_prog / 128;
+                let p = music_prog % 128;
+                music_prog = music_prog.checked_add(1).ok_or(Error::TableLimitExceeded)?;
+                (b, p, NATIVE_MUSIC_RATE_HZ)
+            };
 
-        entries.push(ShdrEntry {
-            bank_idx,
-            prog_idx,
-            start,
-            end,
-            loop_start,
-            loop_end,
-            sample_rate: rate,
-            looped,
-            is_sfx,
-            ordinal,
-        });
-        Ok(())
-    };
+            entries.push(ShdrEntry {
+                bank_idx,
+                prog_idx,
+                start,
+                end,
+                loop_start,
+                loop_end,
+                sample_rate: rate,
+                pitch_correction: finetune_to_cents(sample.header.finetune),
+                looped,
+                is_sfx,
+                ordinal,
+            });
+            Ok(())
+        };
 
     for (i, s) in audio.music_samples().enumerate() {
         push_sample(s, false, i)?;
@@ -366,7 +396,7 @@ pub fn build_sf2<'a>(audio: &TorusAudio<'a>, bank_name: &str) -> Result<Vec<u8>>
         shdr.extend_from_slice(&e.loop_end.to_le_bytes());
         shdr.extend_from_slice(&e.sample_rate.to_le_bytes());
         shdr.push(ROOT_KEY);
-        shdr.push(0); // pitch correction
+        shdr.push(e.pitch_correction as u8); // chPitchCorrection (cents)
         shdr.extend_from_slice(&0u16.to_le_bytes());
         shdr.extend_from_slice(&1u16.to_le_bytes()); // monoSample
     }

@@ -58,6 +58,9 @@ pub struct Detection {
     pub period_table_offset: Option<usize>,
 }
 
+/// Maximum number of `"MUSC"` candidate offsets structurally validated per ROM scan.
+const MAX_MUSC_CANDIDATES: usize = 256;
+
 /// Returns `true` if `rom` contains a structurally valid Torus Games `MUSC` soundbank.
 #[must_use]
 pub fn detect(rom: &[u8]) -> bool {
@@ -71,14 +74,22 @@ pub fn detect_details(rom: &[u8]) -> Option<Detection> {
         return None;
     }
 
-    let mut pos = 0usize;
-    while pos + 16 <= rom.len() {
-        if rom[pos..pos + 4] == MUSC_MAGIC {
+    let max_pos = rom.len() - 16;
+    let mut candidates = 0usize;
+    for (idx, chunk) in rom.chunks_exact(4).enumerate() {
+        let pos = idx * 4;
+        if pos > max_pos {
+            break;
+        }
+        if chunk == MUSC_MAGIC {
             if let Some(det) = validate_musc_at(rom, pos) {
                 return Some(det);
             }
+            candidates += 1;
+            if candidates >= MAX_MUSC_CANDIDATES {
+                break;
+            }
         }
-        pos += 4;
     }
     None
 }
@@ -99,13 +110,14 @@ pub(crate) fn read_i32_le(buf: &[u8], off: usize) -> Option<i32> {
 }
 
 fn find_subslice_aligned(haystack: &[u8], needle: &[u8], align: usize) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() || align == 0 {
+    let &first = needle.first()?;
+    if haystack.len() < needle.len() || align == 0 {
         return None;
     }
     let mut i = 0usize;
     let limit = haystack.len() - needle.len();
     while i <= limit {
-        if haystack[i..i + needle.len()] == *needle {
+        if haystack[i] == first && haystack[i..i + needle.len()] == *needle {
             return Some(i);
         }
         i += align;
@@ -126,7 +138,8 @@ fn validate_sample_table(
     }
     let entries_start = table_offset.checked_add(4)?;
     let entries_bytes = count_usize.checked_mul(12)?;
-    if entries_start.checked_add(entries_bytes)? > rom.len() {
+    let table_end = entries_start.checked_add(entries_bytes)?;
+    if table_end > rom.len() {
         return None;
     }
 
@@ -160,7 +173,13 @@ fn validate_sample_table(
         };
         let pcm_off_i64 = i64::try_from(desc_off).ok()?.checked_add(rel)?;
         let pcm_off = usize::try_from(pcm_off_i64).ok()?;
-        if pcm_off < musc_offset + 16 || pcm_off.checked_add(byte_len)? > rom.len() {
+        let pcm_end = pcm_off.checked_add(byte_len)?;
+        if pcm_off < musc_offset + 16 || pcm_end > rom.len() {
+            return None;
+        }
+        // Reject PCM payloads overlapping the sample descriptor table itself so Rev0
+        // signed 32-bit offsets shifted by >> 8 cannot alias table bytes as Rev1.
+        if pcm_off < table_end && table_offset < pcm_end {
             return None;
         }
         non_empty_valid += 1;
@@ -262,7 +281,7 @@ fn validate_musc_at(rom: &[u8], musc_offset: usize) -> Option<Detection> {
         return None;
     }
 
-    // Try Rev1/Rev2 layout first (14/15 titles), then Rev0 layout (early 4-ch titles).
+    // Try Rev1/Rev2 variable-channel layout first, then Rev0 fixed 4-channel layout.
     let is_rev0 = if let (Some(m_valid), Some(x_valid), Some(())) = (
         validate_sample_table(rom, musc_offset, music_sample_table_offset, music_sample_count, false),
         validate_sample_table(rom, musc_offset, sfx_sample_table_offset, sfx_sample_count, false),

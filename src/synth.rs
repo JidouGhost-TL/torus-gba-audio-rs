@@ -87,7 +87,8 @@ pub fn period_to_playback_hz(period: u16, scale: u8, sample_rate_hz: u32) -> f64
     (step / FP15_ONE as f64) * (sample_rate_hz as f64)
 }
 
-/// Computes the hardware mixer gain word `((channel_vol * master_vol * headroom) >> 5)`.
+/// Computes the hardware mixer gain word `((channel_vol * master_vol * headroom) >> 5)`,
+/// clamped to `[0, i16::MAX]`.
 #[must_use]
 pub const fn compute_voice_gain(channel_vol: u8, master_vol: u8, num_channels: usize) -> i16 {
     let ch_v = if channel_vol > 64 { 64 } else { channel_vol as u32 };
@@ -96,10 +97,17 @@ pub const fn compute_voice_gain(channel_vol: u8, master_vol: u8, num_channels: u
         256
     } else if num_channels < HEADROOM_TABLE.len() {
         HEADROOM_TABLE[num_channels] as u32
+    } else if num_channels >= 256 {
+        1
     } else {
         256 / (num_channels as u32)
     };
-    ((ch_v * mast_v * headroom) >> 5) as i16
+    let raw = (ch_v * mast_v * headroom) >> 5;
+    if raw > i16::MAX as u32 {
+        i16::MAX
+    } else {
+        raw as i16
+    }
 }
 
 /// Clamps an accumulated 8-bit `DirectSound` FIFO sample to `[-128, 127]` and scales to `i16`.
@@ -246,33 +254,42 @@ impl AccuracySynth {
         ));
         let pcm = sample.pcm;
         let looped = sample.header.is_looped();
-        let loop_end = (sample.header.loop_end() as usize).min(pcm.len());
-        let loop_len = (sample.header.loop_length as usize).min(loop_end);
-        let loop_end_fp = (loop_end as u32) << FP15_SHIFT;
-        let loop_len_fp = (loop_len as u32) << FP15_SHIFT;
-        let end_fp = (pcm.len() as u32) << FP15_SHIFT;
+        let loop_start = (sample.header.loop_start as usize).min(pcm.len());
+        let loop_end = loop_start
+            .saturating_add(sample.header.loop_length as usize)
+            .min(pcm.len());
+        let loop_len = loop_end.saturating_sub(loop_start);
+        let loop_start_fp = (loop_start as u64) << FP15_SHIFT;
+        let loop_end_fp = (loop_end as u64) << FP15_SHIFT;
+        let loop_len_fp = (loop_len as u64) << FP15_SHIFT;
+        let end_fp = (pcm.len() as u64) << FP15_SHIFT;
+        let step_fp = u64::from(voice.step_fp15);
+        let mut pos_fp = u64::from(voice.pos_fp15);
 
         for out in target.iter_mut() {
             if !voice.active {
                 break;
             }
-            if looped && loop_len > 0 {
-                if voice.pos_fp15 >= loop_end_fp {
-                    voice.pos_fp15 = voice.pos_fp15.wrapping_sub(loop_len_fp);
+            if looped && loop_len_fp > 0 {
+                if pos_fp >= loop_end_fp {
+                    let excess = pos_fp - loop_start_fp;
+                    let wraps = excess / loop_len_fp;
+                    pos_fp = loop_start_fp + (excess % loop_len_fp);
                     if voice.loop_count > 0 {
-                        voice.loop_count -= 1;
+                        let dec = wraps.min(u64::from(voice.loop_count)) as u8;
+                        voice.loop_count -= dec;
                         if voice.loop_count == 0 {
                             voice.active = false;
                             break;
                         }
                     }
                 }
-            } else if voice.pos_fp15 >= end_fp {
+            } else if pos_fp >= end_fp {
                 voice.active = false;
                 break;
             }
 
-            let idx = (voice.pos_fp15 >> FP15_SHIFT) as usize;
+            let idx = (pos_fp >> FP15_SHIFT) as usize;
             let Some(&raw_byte) = pcm.get(idx) else {
                 voice.active = false;
                 break;
@@ -282,8 +299,28 @@ impl AccuracySynth {
             let mixed = (i32::from(*out) + contrib).clamp(-128, 127);
             *out = mixed as i8;
 
-            voice.pos_fp15 = voice.pos_fp15.wrapping_add(voice.step_fp15);
+            pos_fp = pos_fp.saturating_add(step_fp);
         }
+
+        if voice.active {
+            if looped && loop_len_fp > 0 {
+                if pos_fp >= loop_end_fp {
+                    let excess = pos_fp - loop_start_fp;
+                    let wraps = excess / loop_len_fp;
+                    pos_fp = loop_start_fp + (excess % loop_len_fp);
+                    if voice.loop_count > 0 {
+                        let dec = wraps.min(u64::from(voice.loop_count)) as u8;
+                        voice.loop_count -= dec;
+                        if voice.loop_count == 0 {
+                            voice.active = false;
+                        }
+                    }
+                }
+            } else if pos_fp >= end_fp {
+                voice.active = false;
+            }
+        }
+        voice.pos_fp15 = pos_fp.min(u64::from(u32::MAX)) as u32;
     }
 
     /// Renders a single [`TorusVoice`] directly into 16-bit stereo PCM output buffers.
@@ -319,7 +356,8 @@ impl AccuracySynth {
         }
     }
 
-    /// Renders `ticks` hardware Timer 2 ticks (`ticks * 256` stereo frames) of a [`SongPlayer`].
+    /// Renders a [`SongPlayer`] into 16-bit stereo output buffers, stepping the sequencer once
+    /// per hardware Timer 2 tick (`256` frames) and returning the number of frames written.
     pub fn render_song_ticks_i16(
         &self,
         audio: &TorusAudio<'_>,
@@ -417,6 +455,33 @@ impl StudioSynth {
         left_out: &mut [f32],
         right_out: &mut [f32],
     ) {
+        let vol_norm = f32::from(volume.min(64)) / 64.0 * self.master_gain;
+        self.render_voice_internal_f32(
+            sample,
+            pos,
+            playback_hz,
+            vol_norm,
+            pan,
+            None,
+            None,
+            left_out,
+            right_out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_voice_internal_f32(
+        &self,
+        sample: &Sample<'_>,
+        pos: &mut f64,
+        playback_hz: f64,
+        vol_norm: f32,
+        pan: f32,
+        mut loop_count: Option<&mut u8>,
+        mut active: Option<&mut bool>,
+        left_out: &mut [f32],
+        right_out: &mut [f32],
+    ) {
         let frames = left_out.len().min(right_out.len());
         if sample.pcm.is_empty()
             || frames == 0
@@ -431,34 +496,66 @@ impl StudioSynth {
         let pcm = sample.pcm;
         let len = pcm.len();
         let looped = sample.header.is_looped();
-        let loop_end = (sample.header.loop_end() as usize).min(len);
-        let loop_len = (sample.header.loop_length as usize).min(loop_end);
+        let loop_start = (sample.header.loop_start as usize).min(len);
+        let loop_end = loop_start
+            .saturating_add(sample.header.loop_length as usize)
+            .min(len);
+        let loop_len = loop_end.saturating_sub(loop_start);
+        let loop_start_f = loop_start as f64;
+        let loop_end_f = loop_end as f64;
+        let loop_len_f = loop_len as f64;
         let step = playback_hz / f64::from(self.sample_rate_hz);
 
-        let vol_norm = f32::from(volume.min(64)) / 64.0 * self.master_gain;
+        let vol = if vol_norm.is_finite() {
+            vol_norm.max(0.0)
+        } else {
+            0.0
+        };
         let p = if pan.is_finite() {
             pan.clamp(-1.0, 1.0)
         } else {
             0.0
         };
-        let gain_l = vol_norm * (0.5 * (1.0 - p)).min(1.0);
-        let gain_r = vol_norm * (0.5 * (1.0 + p)).min(1.0);
+        let gain_l = vol * (0.5 * (1.0 - p)).min(1.0);
+        let gain_r = vol * (0.5 * (1.0 + p)).min(1.0);
 
         for i in 0..frames {
             if looped && loop_len > 0 {
-                while *pos >= loop_end as f64 {
-                    *pos -= loop_len as f64;
+                if *pos >= loop_end_f {
+                    let excess = *pos - loop_start_f;
+                    let wraps = (excess / loop_len_f) as u64;
+                    let wrapped = loop_start_f + excess % loop_len_f;
+                    *pos = if wrapped >= loop_end_f || !wrapped.is_finite() {
+                        loop_start_f
+                    } else {
+                        wrapped
+                    };
+                    if let Some(lc) = loop_count.as_deref_mut() {
+                        if *lc > 0 {
+                            let dec = wraps.max(1).min(u64::from(*lc)) as u8;
+                            *lc -= dec;
+                            if *lc == 0 {
+                                if let Some(act) = active.as_deref_mut() {
+                                    *act = false;
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
             } else if *pos >= len as f64 {
+                if let Some(act) = active.as_deref_mut() {
+                    *act = false;
+                }
                 break;
             }
 
-            let idx0 = *pos as usize;
-            let frac = (*pos - idx0 as f64) as f32;
-            let idx1 = if idx0 + 1 < len {
+            let idx0 = (*pos as usize).min(len - 1);
+            let frac = ((*pos - idx0 as f64) as f32).clamp(0.0, 1.0);
+            let idx1 = if looped && loop_len > 0 && idx0 + 1 >= loop_end {
+                loop_start
+            } else if idx0 + 1 < len {
                 idx0 + 1
-            } else if looped && loop_len > 0 {
-                loop_end - loop_len
             } else {
                 idx0
             };
@@ -467,15 +564,26 @@ impl StudioSynth {
             let s1 = f32::from(pcm[idx1] as i8) / 128.0;
             let interp = s0 + (s1 - s0) * frac;
 
-            left_out[i] = (left_out[i] + interp * gain_l).clamp(-1.0, 1.0);
-            right_out[i] = (right_out[i] + interp * gain_r).clamp(-1.0, 1.0);
+            let base_l = if left_out[i].is_finite() {
+                left_out[i]
+            } else {
+                0.0
+            };
+            let base_r = if right_out[i].is_finite() {
+                right_out[i]
+            } else {
+                0.0
+            };
+            left_out[i] = (base_l + interp * gain_l).clamp(-1.0, 1.0);
+            right_out[i] = (base_r + interp * gain_r).clamp(-1.0, 1.0);
 
             *pos += step;
         }
     }
 
     /// Renders a [`SongPlayer`] at `self.sample_rate_hz()` (default `48,000 Hz`) into stereo `f32`
-    /// output buffers, advancing the sequencer at `50.0 Hz` (`12,797 Hz / 256` ticks/sec).
+    /// output buffers, advancing the sequencer at the player's hardware Timer 2 tick rate
+    /// (`50.0 Hz` for Mode 0 `12,797 Hz`, or `59.69 Hz` for Mode 1 `15,280 Hz`).
     pub fn render_song_f32(
         &self,
         audio: &TorusAudio<'_>,
@@ -487,8 +595,9 @@ impl StudioSynth {
         left_out[..total_frames].fill(0.0);
         right_out[..total_frames].fill(0.0);
 
+        let hw_rate_hz = player.hardware_rate_hz();
         let frames_per_tick = ((u64::from(self.sample_rate_hz) * TICK_SAMPLES as u64)
-            / u64::from(HARDWARE_RATE_LOW_HZ))
+            / u64::from(hw_rate_hz))
             .max(1) as usize;
         let num_ch = usize::from(player.num_channels()).max(1);
         let ch_scale = 1.0 / (num_ch as f32 * 0.5).max(1.0);
@@ -501,28 +610,61 @@ impl StudioSynth {
             for c in 0..num_ch {
                 if let Some((voice, sample)) = player.channel_voice_and_sample(audio, c) {
                     let hz = (f64::from(voice.step_fp15) / f64::from(FP15_ONE))
-                        * f64::from(HARDWARE_RATE_LOW_HZ);
+                        * f64::from(hw_rate_hz);
                     let mut pos = f64::from(voice.pos_fp15) / f64::from(FP15_ONE);
                     // Subtle stereo separation (70% L/R) for pleasant studio listening.
                     let pan = if voice.is_right_channel() { 0.7 } else { -0.7 };
-                    let scaled_vol =
-                        ((f32::from(voice.volume) * ch_scale).clamp(0.0, 64.0)) as u8;
-                    self.render_voice_f32(
+                    let vol_norm =
+                        (f32::from(voice.volume.min(64)) * ch_scale / 64.0) * self.master_gain;
+                    self.render_voice_internal_f32(
                         &sample,
                         &mut pos,
                         hz,
-                        scaled_vol,
+                        vol_norm,
                         pan,
+                        Some(&mut voice.loop_count),
+                        Some(&mut voice.active),
                         &mut left_out[offset..offset + chunk],
                         &mut right_out[offset..offset + chunk],
                     );
-                    let max_fp = (sample.pcm.len() as u64) << FP15_SHIFT;
-                    let new_fp = (pos * f64::from(FP15_ONE)) as u64;
-                    if !sample.header.is_looped() && new_fp >= max_fp {
-                        voice.active = false;
-                    } else {
-                        voice.pos_fp15 = new_fp.min(u64::from(u32::MAX)) as u32;
+
+                    let len = sample.pcm.len();
+                    let looped = sample.header.is_looped();
+                    let loop_start = (sample.header.loop_start as usize).min(len);
+                    let loop_end = loop_start
+                        .saturating_add(sample.header.loop_length as usize)
+                        .min(len);
+                    let loop_len = loop_end.saturating_sub(loop_start);
+
+                    if voice.active {
+                        if looped && loop_len > 0 {
+                            let loop_start_f = loop_start as f64;
+                            let loop_end_f = loop_end as f64;
+                            let loop_len_f = loop_len as f64;
+                            if pos >= loop_end_f {
+                                let excess = pos - loop_start_f;
+                                let wraps = (excess / loop_len_f) as u64;
+                                let wrapped = loop_start_f + excess % loop_len_f;
+                                pos = if wrapped >= loop_end_f || !wrapped.is_finite() {
+                                    loop_start_f
+                                } else {
+                                    wrapped
+                                };
+                                if voice.loop_count > 0 {
+                                    let dec = wraps.max(1).min(u64::from(voice.loop_count)) as u8;
+                                    voice.loop_count -= dec;
+                                    if voice.loop_count == 0 {
+                                        voice.active = false;
+                                    }
+                                }
+                            }
+                        } else if pos >= len as f64 {
+                            voice.active = false;
+                        }
                     }
+
+                    let new_fp = (pos.max(0.0) * f64::from(FP15_ONE)) as u64;
+                    voice.pos_fp15 = new_fp.min(u64::from(u32::MAX)) as u32;
                 }
             }
             offset += chunk;

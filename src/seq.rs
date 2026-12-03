@@ -5,12 +5,13 @@
 //! - Byte 0: high nibble = ProTracker effect (`0x0..=0xF`)
 //! - Byte 1: 1-based sample number (`0` = keep current sample)
 //! - Byte 2: 1-based note index (`0` = none; `1..=48` for `Rev0`, `1..=72` for `Rev1`/`Rev2`)
-//! - Byte 3: effect parameter (`0x00..=0xFF`)
+//! - Byte 3: effect parameter (`0x00..=0xFF`; note that Pattern Break `Dxx` stores the target
+//!   row as a plain binary byte `0..63`, unlike original ProTracker's BCD encoding)
 
 use crate::detect::Revision;
 use crate::parse::{Sample, Song, TorusAudio};
 use crate::synth::{compute_pitch_step, note_to_period, TorusVoice};
-use crate::SCALE_LOW;
+use crate::{HARDWARE_RATE_HIGH_HZ, HARDWARE_RATE_LOW_HZ, SCALE_HIGH, SCALE_LOW};
 
 /// Number of rows in every Torus Games tracker pattern.
 pub const PATTERN_ROWS: usize = 64;
@@ -134,6 +135,7 @@ struct ChannelState {
     tremolo_param: u8,
     tremolo_pos: u8,
     sample_offset_bytes: u32,
+    sample_loop_count: u8,
     effect: u8,
     param: u8,
     base_volume: u8,
@@ -154,6 +156,7 @@ impl ChannelState {
             tremolo_param: 0,
             tremolo_pos: 0,
             sample_offset_bytes: 0,
+            sample_loop_count: 0,
             effect: 0,
             param: 0,
             base_volume: 64,
@@ -233,6 +236,23 @@ impl SongPlayer {
         self.num_channels
     }
 
+    /// Returns the pitch scale constant (`139` for Mode 0, `117` for Mode 1).
+    #[must_use]
+    pub const fn scale(&self) -> u8 {
+        self.scale
+    }
+
+    /// Returns the hardware sample rate in Hz for this player's pitch scale
+    /// ([`HARDWARE_RATE_HIGH_HZ`] for [`SCALE_HIGH`], otherwise [`HARDWARE_RATE_LOW_HZ`]).
+    #[must_use]
+    pub const fn hardware_rate_hz(&self) -> u32 {
+        if self.scale == SCALE_HIGH {
+            HARDWARE_RATE_HIGH_HZ
+        } else {
+            HARDWARE_RATE_LOW_HZ
+        }
+    }
+
     /// Returns the active voice and its music sample for `channel`, if playing.
     #[must_use]
     pub fn channel_voice_and_sample<'a>(
@@ -309,8 +329,23 @@ impl SongPlayer {
                 continue;
             };
             let ch = &mut self.channels[c];
+            let prev_effect = ch.effect;
+            let prev_param = ch.param;
             ch.effect = cell.effect;
             ch.param = cell.param;
+
+            // Restore base pitch when Arpeggio (0xy) or Vibrato (4xy/6xy) ends or starts a new row.
+            if ch.period != 0
+                && ((prev_effect == 0x0 && prev_param != 0)
+                    || prev_effect == 0x4
+                    || prev_effect == 0x6)
+            {
+                ch.voice.step_fp15 = compute_pitch_step(ch.period, self.scale);
+            }
+            // Restore base volume when Tremolo (7xy) ends or starts a new row.
+            if prev_effect == 0x7 {
+                ch.voice.volume = ch.base_volume;
+            }
 
             // Sample change (1-based)
             if cell.sample != 0 {
@@ -318,6 +353,7 @@ impl SongPlayer {
                 if let Some(samp) = audio.music_sample(s_idx) {
                     ch.sample_index = Some(s_idx);
                     ch.finetune = samp.header.finetune & 0x0F;
+                    ch.sample_loop_count = samp.header.loop_count;
                     ch.base_volume = samp.header.volume.min(64);
                     ch.voice.volume = ch.base_volume;
                 }
@@ -340,6 +376,7 @@ impl SongPlayer {
                         ch.tremolo_pos = 0;
                         if let Some(s_idx) = ch.sample_index {
                             if let Some(samp) = audio.music_sample(s_idx) {
+                                ch.sample_loop_count = samp.header.loop_count;
                                 ch.voice = TorusVoice::trigger(
                                     &samp,
                                     period,
@@ -381,6 +418,7 @@ impl SongPlayer {
                     ch.base_volume = v;
                     ch.voice.volume = v;
                 }
+                // Pattern Break: Torus Games encodes target row as plain binary (0..63), not BCD.
                 0xD => self.break_row = Some(cell.param),
                 0xE => match cell.param >> 4 {
                     0x1 => {
@@ -488,6 +526,7 @@ impl SongPlayer {
                         let interval = ch.param & 0x0F;
                         if interval != 0 && self.tick % interval == 0 {
                             ch.voice.pos_fp15 = 0;
+                            ch.voice.loop_count = ch.sample_loop_count;
                             ch.voice.active = true;
                         }
                     }

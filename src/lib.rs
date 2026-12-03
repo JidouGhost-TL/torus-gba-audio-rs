@@ -16,8 +16,8 @@
 //! - Signed 8-bit PCM samples described by 12-byte descriptors (`Rev0`: signed 32-bit relative
 //!   offset; `Rev1`/`Rev2`: packed signed 24-bit relative offset + 8-bit loop-count flags),
 //!   mixed with 17.15 fixed-point resampling and `256 / N` per-channel headroom scaling.
-//! - Fixed-stride 4-byte-per-cell ProTracker-derived patterns (64 rows per pattern, 4–8
-//!   channels, hard-panned Left/Right by channel parity) with standard effects (`0`–`F`).
+//! - Fixed-stride 4-byte-per-cell ProTracker-derived patterns (64 rows per pattern, up to
+//!   16 channels, hard-panned Left/Right by channel parity) with standard effects (`0`–`F`).
 //!
 //! # Quickstart
 //!
