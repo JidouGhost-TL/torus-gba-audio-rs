@@ -1,0 +1,24 @@
+[package]
+name = "torus-gba-audio"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+authors = ["The gbakit Authors"]
+description = "Clean-room no_std parser, software synthesizers, ProTracker-derived sequencer, WAV16 exporter, and SF2 2.04 builder for the Torus Games GBA Stereo DirectSound audio engine"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+keywords = ["gba", "audio", "synthesizer", "soundfont", "no-std"]
+categories = ["multimedia::audio", "emulators", "no-std"]
+
+[features]
+default = ["std"]
+std = ["alloc"]
+alloc = []
+
+[dependencies]
+
+[dev-dependencies]
+
+[[bench]]
+name = "bench_audio"
+harness = false
